@@ -1,6 +1,7 @@
-//go:build linux && !baremetal && !nintendoswitch && !wasm_unknown && !tinygo.wasm
+//go:build (linux || darwin) && !baremetal && !nintendoswitch && !wasm_unknown && !tinygo.wasm
 
-// TINYGO: a small epoll poller for the host netdev. A goroutine that would
+// TINYGO: a small poller for the host netdev, over epoll on linux and kqueue
+// on darwin (netpoll_epoll.go, netpoll_kqueue.go). A goroutine that would
 // block parks here until the fd is ready, its deadline passes, or it closes.
 
 package net
@@ -17,7 +18,7 @@ var errPollClosed = errors.New("net: use of closed network connection")
 type pollDesc struct {
 	readers []chan error
 	writers []chan error
-	inEpoll bool
+	pollState
 
 	// An interrupt that found no parked waiter, so the next wait returns at once.
 	readInterrupt  bool
@@ -33,7 +34,7 @@ type netPoller struct {
 	mu      sync.Mutex
 	started bool
 	err     error
-	epfd    int
+	pfd     int
 	fds     map[int]*pollDesc
 }
 
@@ -43,9 +44,9 @@ var poller netPoller
 func (p *netPoller) start() error {
 	if !p.started {
 		p.started = true
-		p.epfd, p.err = syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
+		p.pfd, p.err = pollCreate()
 		if p.err == nil {
-			go p.loop(p.epfd)
+			go p.loop(p.pfd)
 		}
 	}
 	return p.err
@@ -98,10 +99,7 @@ func (p *netPoller) close(fd int) error {
 		return syscall.Close(fd)
 	}
 	pd.closing = true
-	if pd.inEpoll {
-		syscall.EpollCtl(p.epfd, syscall.EPOLL_CTL_DEL, fd, nil)
-		pd.inEpoll = false
-	}
+	pollDisarm(p.pfd, fd, pd)
 	chs := append(pd.readers, pd.writers...)
 	pd.readers, pd.writers = nil, nil
 	p.mu.Unlock()
@@ -111,38 +109,11 @@ func (p *netPoller) close(fd int) error {
 	return nil
 }
 
-func (pd *pollDesc) events() uint32 {
-	var ev uint32
-	if len(pd.readers) != 0 {
-		ev |= syscall.EPOLLIN | syscall.EPOLLRDHUP
-	}
-	if len(pd.writers) != 0 {
-		ev |= syscall.EPOLLOUT
-	}
-	if ev != 0 {
-		ev |= syscall.EPOLLONESHOT
-	}
-	return ev
-}
-
-// arm programs epoll for the waiters on fd. If that fails, it wakes them with
-// the error. Must be called with p.mu held.
+// arm programs the kernel poller for the waiters on fd. If that fails, it
+// wakes them with the error. Must be called with p.mu held.
 func (p *netPoller) arm(fd int, pd *pollDesc) {
-	ev := pd.events()
-	if ev == 0 {
-		if pd.inEpoll {
-			syscall.EpollCtl(p.epfd, syscall.EPOLL_CTL_DEL, fd, nil)
-			pd.inEpoll = false
-		}
-		return
-	}
-	op := syscall.EPOLL_CTL_ADD
-	if pd.inEpoll {
-		op = syscall.EPOLL_CTL_MOD
-	}
-	err := syscall.EpollCtl(p.epfd, op, fd, &syscall.EpollEvent{Events: ev, Fd: int32(fd)})
+	err := pollArm(p.pfd, fd, pd)
 	if err == nil {
-		pd.inEpoll = true
 		return
 	}
 	chs := append(pd.readers, pd.writers...)
@@ -150,6 +121,26 @@ func (p *netPoller) arm(fd int, pd *pollDesc) {
 	for _, ch := range chs {
 		ch <- err
 	}
+}
+
+// ready wakes the waiters on fd for the directions that are ready and rearms
+// the poller for any left. Must be called with p.mu held.
+func (p *netPoller) ready(fd int, read, write bool) {
+	pd := p.fds[fd]
+	if pd == nil {
+		return
+	}
+	var chs []chan error
+	if read {
+		chs, pd.readers = append(chs, pd.readers...), nil
+	}
+	if write {
+		chs, pd.writers = append(chs, pd.writers...), nil
+	}
+	for _, ch := range chs {
+		ch <- nil
+	}
+	p.arm(fd, pd)
 }
 
 // wait blocks until fd is ready for writing (write) or reading, the deadline
@@ -245,44 +236,6 @@ func (p *netPoller) interrupt(fd int, write bool) {
 	p.mu.Unlock()
 	for _, ch := range chs {
 		ch <- errPollInterrupted
-	}
-}
-
-func (p *netPoller) loop(epfd int) {
-	events := make([]syscall.EpollEvent, 64)
-	for {
-		n, err := syscall.EpollWait(epfd, events, pollWaitMsec)
-		if err == syscall.EINTR {
-			continue
-		}
-		if err != nil {
-			return
-		}
-		if n == 0 {
-			time.Sleep(pollIdle)
-			continue
-		}
-		p.mu.Lock()
-		for _, e := range events[:n] {
-			pd := p.fds[int(e.Fd)]
-			if pd == nil {
-				continue
-			}
-			// On an error or hangup, wake everyone so they see the real result.
-			hup := e.Events&(syscall.EPOLLERR|syscall.EPOLLHUP|syscall.EPOLLRDHUP) != 0
-			var chs []chan error
-			if hup || e.Events&syscall.EPOLLIN != 0 {
-				chs, pd.readers = append(chs, pd.readers...), nil
-			}
-			if hup || e.Events&syscall.EPOLLOUT != 0 {
-				chs, pd.writers = append(chs, pd.writers...), nil
-			}
-			for _, ch := range chs {
-				ch <- nil
-			}
-			p.arm(int(e.Fd), pd)
-		}
-		p.mu.Unlock()
 	}
 }
 

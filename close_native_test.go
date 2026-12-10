@@ -1,4 +1,4 @@
-//go:build linux && !baremetal && !tinygo.wasm
+//go:build (linux || darwin) && !baremetal && !tinygo.wasm
 
 package net
 
@@ -71,7 +71,7 @@ func TestCloseDescriptorReuse(t *testing.T) {
 				t.Fatal(err)
 			}
 			if replacement != fd {
-				if err := syscall.Dup3(replacement, fd, 0); err != nil {
+				if err := dupTo(replacement, fd); err != nil {
 					syscall.Close(replacement)
 					t.Fatal(err)
 				}

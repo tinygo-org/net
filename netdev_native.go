@@ -1,6 +1,7 @@
-//go:build linux && !baremetal && !nintendoswitch && !wasm_unknown && !tinygo.wasm
+//go:build (linux || darwin) && !baremetal && !nintendoswitch && !wasm_unknown && !tinygo.wasm
 
-// TINYGO: Native (host) netdev for the TinyGo "linux" target.
+// TINYGO: Native (host) netdev for the TinyGo "linux" and "darwin" targets.
+// The per-OS socket calls are in netdev_native_linux.go and netdev_native_darwin.go.
 //
 // On the native linux target TinyGo does NOT override the "syscall" package, so
 // the standard library's syscall.Socket/Connect/Bind/... are available and the
@@ -87,7 +88,7 @@ func (*hostNetdev) Socket(domain, stype, protocol int) (int, error) {
 		protocol = syscall.IPPROTO_TCP
 	}
 
-	fd, err := syscall.Socket(domain, stype|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, protocol)
+	fd, err := sockOpen(domain, stype, protocol)
 	if err != nil {
 		return -1, err
 	}
@@ -153,8 +154,10 @@ func (*hostNetdev) PollInterrupt(sockfd int, write bool) {
 	poller.interrupt(sockfd, write)
 }
 
+// Listen uses the host's largest backlog, as the standard library does. The
+// small backlog the net package passes for boards makes busy servers drop dials.
 func (*hostNetdev) Listen(sockfd int, backlog int) error {
-	return syscall.Listen(sockfd, backlog)
+	return syscall.Listen(sockfd, max(backlog, syscall.SOMAXCONN))
 }
 
 func (*hostNetdev) Accept(sockfd int) (int, netip.AddrPort, error) {
@@ -163,7 +166,7 @@ func (*hostNetdev) Accept(sockfd int) (int, netip.AddrPort, error) {
 	}
 	defer poller.release(sockfd)
 	for {
-		nfd, sa, err := syscall.Accept4(sockfd, syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC)
+		nfd, sa, err := sockAccept(sockfd)
 		switch err {
 		case nil:
 		case syscall.EINTR:
