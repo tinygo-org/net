@@ -411,13 +411,24 @@ const (
 // dnsLookup resolves name by querying the system nameservers over UDP,
 // preferring an IPv4 (A) answer and falling back to IPv6 (AAAA).
 func dnsLookup(name string) (netip.Addr, error) {
-	if addr, err := dnsLookupType(name, dnsTypeA); err == nil {
+	addr, errA := dnsLookupType(name, dnsTypeA)
+	if errA == nil {
 		return addr, nil
 	}
-	if addr, err := dnsLookupType(name, dnsTypeAAAA); err == nil {
+	addr, errAAAA := dnsLookupType(name, dnsTypeAAAA)
+	if errAAAA == nil {
 		return addr, nil
+	}
+	if isNotFoundErr(errA) && isNotFoundErr(errAAAA) {
+		return netip.Addr{}, &DNSError{Err: errNoSuchHost.Error(), Name: name, IsNotFound: true}
 	}
 	return netip.Addr{}, &DNSError{Err: "no address found", Name: name}
+}
+
+// isNotFoundErr reports whether err is a not found DNSError.
+func isNotFoundErr(err error) bool {
+	dnsErr, ok := err.(*DNSError)
+	return ok && dnsErr.IsNotFound
 }
 
 // dnsLookupType resolves name for a single DNS record type (A or AAAA).
