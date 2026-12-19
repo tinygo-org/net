@@ -402,7 +402,7 @@ func listenTCP(laddr *TCPAddr) (Listener, error) {
 		return nil, err
 	}
 
-	laddrport := laddr.AddrPort()
+	laddrport := bindAddr(laddr.AddrPort())
 	err = netdev.Bind(fd, laddrport)
 	if err != nil {
 		return nil, err
@@ -445,7 +445,7 @@ func ListenTCP(network string, laddr *TCPAddr) (*TCPListener, error) {
 		return nil, err
 	}
 
-	if err = netdev.Bind(fd, laddr.AddrPort()); err != nil {
+	if err = netdev.Bind(fd, bindAddr(laddr.AddrPort())); err != nil {
 		netdev.Close(fd)
 		return nil, err
 	}
