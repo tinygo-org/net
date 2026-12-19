@@ -188,7 +188,7 @@ func DialUDP(network string, laddr, raddr *UDPAddr) (*UDPConn, error) {
 		return nil, err
 	}
 	lip, _ := netip.AddrFromSlice(laddr.IP)
-	laddrport := netip.AddrPortFrom(lip, uint16(laddr.Port))
+	laddrport := bindAddr(netip.AddrPortFrom(lip, uint16(laddr.Port)))
 
 	// Local bind
 	err = netdev.Bind(fd, laddrport)
@@ -246,7 +246,7 @@ func ListenUDP(network string, laddr *UDPAddr) (*UDPConn, error) {
 	}
 
 	lip, _ := netip.AddrFromSlice(laddr.IP)
-	laddrport := netip.AddrPortFrom(lip, uint16(laddr.Port))
+	laddrport := bindAddr(netip.AddrPortFrom(lip, uint16(laddr.Port)))
 
 	if err = netdev.Bind(fd, laddrport); err != nil {
 		netdev.Close(fd)

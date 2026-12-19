@@ -59,6 +59,15 @@ func socketFamily(ip IP) int {
 	return _AF_INET
 }
 
+// bindAddr returns ap with 0.0.0.0 in place of a missing address, so every
+// netdev binds the port on all addresses of the AF_INET socket socketFamily picks.
+func bindAddr(ap netip.AddrPort) netip.AddrPort {
+	if ap.Addr().IsValid() {
+		return ap
+	}
+	return netip.AddrPortFrom(netip.IPv4Unspecified(), ap.Port())
+}
+
 // netdever is TinyGo's OSI L3/L4 network/transport layer interface.  Network
 // drivers implement the netdever interface, providing a common network L3/L4
 // interface to TinyGo's "net" package.  net.Conn implementations (TCPConn,
