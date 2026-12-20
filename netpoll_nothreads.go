@@ -1,4 +1,4 @@
-//go:build linux && !baremetal && !nintendoswitch && !wasm_unknown && !tinygo.wasm && !scheduler.threads
+//go:build linux && !baremetal && !nintendoswitch && !wasm_unknown && !tinygo.wasm && !scheduler.threads && !scheduler.none
 
 package net
 

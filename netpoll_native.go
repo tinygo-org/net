@@ -1,4 +1,4 @@
-//go:build linux && !baremetal && !nintendoswitch && !wasm_unknown && !tinygo.wasm
+//go:build linux && !baremetal && !nintendoswitch && !wasm_unknown && !tinygo.wasm && !scheduler.none
 
 // TINYGO: a small epoll poller for the host netdev. A goroutine that would
 // block parks here until the fd is ready, its deadline passes, or it closes.
