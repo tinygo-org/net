@@ -4,7 +4,9 @@
 
 package http
 
+import "time"
+
 // RoundTrip implements a RoundTripper over HTTP.
 func (t *Transport) RoundTrip(req *Request) (*Response, error) {
-	return t.roundTrip(req)
+	return t.roundTrip(req, time.Time{})
 }

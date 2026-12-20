@@ -105,10 +105,8 @@ type Client struct {
 	// The Client cancels requests to the underlying Transport
 	// as if the Request's Context ended.
 	//
-	// For compatibility, the Client will also use the deprecated
-	// CancelRequest method on Transport if found. New
-	// RoundTripper implementations should use the Request's Context
-	// for cancellation instead of implementing CancelRequest.
+	// Bare metal and scheduler=none rely on driver deadlines after dialing.
+	// Blocked upload readers and custom transports need their own timeouts.
 	Timeout time.Duration
 }
 
@@ -160,11 +158,7 @@ func (c *Client) send(req *Request, deadline time.Time) (resp *Response, didTime
 			req.AddCookie(cookie)
 		}
 	}
-	rt := c.Transport
-	if rt == nil {
-		rt = DefaultTransport
-	}
-	resp, didTimeout, err = send(req, rt, deadline)
+	resp, didTimeout, err = send(req, c.transport(), deadline)
 	if err != nil {
 		return nil, didTimeout, err
 	}
@@ -181,6 +175,13 @@ func (c *Client) deadline() time.Time {
 		return time.Now().Add(c.Timeout)
 	}
 	return time.Time{}
+}
+
+func (c *Client) transport() RoundTripper {
+	if c.Transport != nil {
+		return c.Transport
+	}
+	return DefaultTransport
 }
 
 // send issues an HTTP request.
@@ -217,25 +218,31 @@ func send(req *Request, rt RoundTripper, deadline time.Time) (resp *Response, di
 		req.Header.Set("Authorization", "Basic "+basicAuth(username, password))
 	}
 
-	stop := func() {}
 	ctx := req.Context()
-	if !deadline.IsZero() {
+	if d, ok := ctx.Deadline(); ok && !deadline.Before(d) {
+		deadline = time.Time{}
+	}
+	stop := func() {}
+	if asyncCancel && !deadline.IsZero() {
 		ctx, stop = context.WithDeadline(ctx, deadline)
 		req = req.WithContext(ctx)
 	}
-	didTimeout = func() bool { return ctx.Err() == context.DeadlineExceeded }
 	if err = ctx.Err(); err != nil {
-		stop()
 		req.closeBody()
-		return nil, didTimeout, err
+	} else if t, ok := rt.(*Transport); !asyncCancel && ok {
+		resp, err = t.roundTrip(req, deadline)
+	} else {
+		resp, err = rt.RoundTrip(req)
 	}
-	resp, err = rt.RoundTrip(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
 		stop()
-		return nil, didTimeout, err
+		if !deadline.IsZero() && err == context.DeadlineExceeded && !time.Now().Before(deadline) {
+			return nil, func() bool { return true }, err
+		}
+		return nil, alwaysFalse, err
 	}
 	if resp == nil {
 		stop()
@@ -248,14 +255,17 @@ func send(req *Request, rt RoundTripper, deadline time.Time) (resp *Response, di
 		}
 		resp.Body = NoBody
 	}
-	resp.Body = &cancelBody{ReadCloser: resp.Body, ctx: ctx, stop: stop}
+	if !asyncCancel || deadline.IsZero() || resp.Body == NoBody {
+		stop()
+	} else if b, ok := resp.Body.(*cancelBody); ok {
+		b.cancelTimer = stop
+	} else {
+		resp.Body = &cancelBody{ReadCloser: resp.Body, req: req, stop: stop}
+	}
 	return resp, nil, nil
 }
 
-func (t *Transport) roundTrip(req *Request) (resp *Response, err error) {
-
-	// TINYGO: This is an approximation of Transport.roudTrip()
-
+func (t *Transport) roundTrip(req *Request, deadline time.Time) (resp *Response, err error) {
 	if req.URL == nil {
 		req.closeBody()
 		return nil, errors.New("http: nil Request.URL")
@@ -297,35 +307,30 @@ func (t *Transport) roundTrip(req *Request) (resp *Response, err error) {
 		return nil, errors.New("http: no Host in request URL")
 	}
 
-	ctx, cancel := context.WithCancel(req.Context())
-	req = req.WithContext(ctx)
-	if req.Body != nil {
-		req.Body = &onceCloseBody{ReadCloser: req.Body}
-	}
-	if req.Cancel != nil {
-		select {
-		case <-req.Cancel:
-			cancel()
-		default:
+	ctx := req.Context()
+	if !asyncCancel {
+		if d, ok := ctx.Deadline(); ok && (deadline.IsZero() || d.Before(deadline)) {
+			deadline = d
 		}
-		go func() {
+	}
+	if err := requestError(req, deadline); err != nil {
+		req.closeBody()
+		return nil, err
+	}
+	cancel := func() {}
+	if asyncCancel && req.Cancel != nil {
+		ctx, cancel = context.WithCancel(ctx)
+		go func(ch <-chan struct{}) {
 			select {
-			case <-req.Cancel:
+			case <-ch:
 				cancel()
 			case <-ctx.Done():
 			}
-		}()
+		}(req.Cancel)
 	}
-	defer func() {
-		if err != nil {
-			req.closeBody()
-			cancel()
-		}
-	}()
 
-	host := req.Host
-	missingPort := !strings.Contains(host, ":")
-	if missingPort {
+	host := req.URL.Host
+	if req.URL.Port() == "" {
 		if scheme == "http" {
 			host += ":80"
 		} else {
@@ -346,54 +351,69 @@ func (t *Transport) roundTrip(req *Request) (resp *Response, err error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", host)
 	})
 	if err != nil {
+		if cause := requestError(req, deadline); cause != nil {
+			err = cause
+		}
+		cancel()
+		req.closeBody()
 		return nil, err
 	}
 
 	closeConn := sync.OnceFunc(func() { conn.Close() })
-	done := make(chan struct{})
-	stop := sync.OnceFunc(func() {
-		close(done)
-		closeConn()
-		cancel()
-	})
-	go func() {
-		select {
-		case <-ctx.Done():
+	stop := closeConn
+	if asyncCancel && ctx.Done() != nil {
+		req = req.WithContext(ctx)
+		if req.Body != nil {
+			req.Body = &onceCloseBody{ReadCloser: req.Body}
+		}
+		unwatch := context.AfterFunc(ctx, func() {
 			closeConn()
 			req.closeBody()
-		case <-done:
+		})
+		stop = func() {
+			unwatch()
+			closeConn()
+			cancel()
 		}
-	}()
+	}
 	defer func() {
 		if err != nil {
-			if ctx.Err() != nil {
-				err = ctx.Err()
+			if cause := requestError(req, deadline); cause != nil {
+				err = cause
 			}
 			stop()
 		}
 	}()
 
+	if err = requestError(req, deadline); err != nil {
+		req.closeBody()
+		return nil, err
+	}
+	if !asyncCancel && !deadline.IsZero() {
+		if err = conn.SetDeadline(deadline); err != nil {
+			req.closeBody()
+			return nil, err
+		}
+	}
 	writer := bufio.NewWriter(conn)
 	if err = req.Write(writer); err != nil {
 		return nil, err
 	}
-	req.closeBody()
 	if err = writer.Flush(); err != nil {
 		return nil, err
 	}
 
-	req.onEOF = closeConn
 	resp, err = ReadResponse(bufio.NewReader(conn), req)
 	if err != nil {
 		return nil, err
 	}
-	if err = ctx.Err(); err != nil {
+	if err = requestError(req, deadline); err != nil {
 		return nil, err
 	}
 	if resp.Body == NoBody {
 		stop()
 	} else {
-		resp.Body = &cancelBody{ReadCloser: resp.Body, ctx: ctx, stop: stop}
+		resp.Body = &cancelBody{ReadCloser: resp.Body, req: req, deadline: deadline, stop: stop}
 	}
 	return resp, nil
 }
@@ -533,15 +553,12 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 	}
 	_ = *c // panic early if c is nil; see go.dev/issue/53521
 
-	var err error
-	var resp *Response
-	var deadline = c.deadline()
-
-	// TINYGO: lots removed here, mostly handling multiple requests.
-	// TINYGO: we just want simple GET, POST, etc.  In and out.
-
-	if resp, _, err = c.send(req, deadline); err != nil {
-		return nil, &url.Error{Op: urlErrorOp(req.Method), URL: req.URL.String(), Err: err}
+	resp, didTimeout, err := c.send(req, c.deadline())
+	if err != nil {
+		if didTimeout() {
+			err = clientTimeoutError{}
+		}
+		return nil, &url.Error{Op: urlErrorOp(req.Method), URL: req.URL.Redacted(), Err: err}
 	}
 
 	return resp, nil

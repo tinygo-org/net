@@ -5,13 +5,16 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 )
 
-// Netdev dialing does not use the context yet.
-// See https://github.com/tinygo-org/net/blob/70037cf71f1ae14175781e162c9c76d1ac730ece/dial.go#L154-L158.
+// A netdev dial can outlive the context. Close any connection returned late.
 func dialRequest(ctx context.Context, dial func() (net.Conn, error)) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if !asyncCancel || ctx.Done() == nil {
+		return dial()
 	}
 	type result struct {
 		conn net.Conn
@@ -20,8 +23,8 @@ func dialRequest(ctx context.Context, dial func() (net.Conn, error)) (net.Conn, 
 	ready := make(chan result)
 	go func() {
 		conn, err := dial()
-		if err != nil && conn != nil {
-			conn.Close()
+		if err != nil {
+			// A netdev dial failure may return a typed nil *net.TCPConn.
 			conn = nil
 		}
 		select {
@@ -57,31 +60,67 @@ func (b *onceCloseBody) Close() error {
 	return b.err
 }
 
+type clientTimeoutError struct{}
+
+func (clientTimeoutError) Error() string {
+	return "context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+}
+func (clientTimeoutError) Timeout() bool { return true }
+func (clientTimeoutError) Unwrap() error { return context.DeadlineExceeded }
+
+func requestError(req *Request, deadline time.Time) error {
+	if err := req.Context().Err(); err != nil {
+		return err
+	}
+	if req.Cancel != nil {
+		select {
+		case <-req.Cancel:
+			return context.Canceled
+		default:
+		}
+	}
+	if !asyncCancel && !deadline.IsZero() && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 type cancelBody struct {
 	io.ReadCloser
-	ctx  context.Context
-	stop func()
-	err  error
+	req         *Request
+	deadline    time.Time
+	stop        func()
+	cancelTimer context.CancelFunc
+	err         error
+}
+
+func (b *cancelBody) finish() {
+	b.stop()
+	if b.cancelTimer != nil {
+		b.cancelTimer()
+	}
 }
 
 func (b *cancelBody) Read(p []byte) (n int, err error) {
 	if b.err != nil {
 		return 0, b.err
 	}
-	if err = b.ctx.Err(); err == nil {
+	if err = requestError(b.req, b.deadline); err == nil {
 		n, err = b.ReadCloser.Read(p)
-		if err != nil && b.ctx.Err() != nil {
-			err = b.ctx.Err()
+		if err != nil {
+			if cause := requestError(b.req, b.deadline); cause != nil {
+				err = cause
+			}
 		}
 	}
 	if err != nil {
 		b.err = err
-		b.stop()
+		b.finish()
 	}
 	return n, err
 }
 
 func (b *cancelBody) Close() error {
-	b.stop()
+	b.finish()
 	return b.ReadCloser.Close()
 }

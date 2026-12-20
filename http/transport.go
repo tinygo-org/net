@@ -28,8 +28,8 @@ type readTrackingBody struct {
 	didClose atomic.Bool
 }
 
-// Transport implements HTTP/1.x with limited options. Native HTTP requests use
-// Dial, DialContext and TLSClientConfig. See https://pkg.go.dev/net/http#Transport.
+// Transport implements HTTP/1.x with limited options. DialContext and Dial
+// apply to plain HTTP. HTTPS uses the device TLS dialer.
 type Transport struct {
 	// Proxy specifies a function to return a proxy for a given Request.
 	//
