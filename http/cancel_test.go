@@ -1,4 +1,4 @@
-//go:build !js
+//go:build !js && !baremetal && !scheduler.none
 
 package http
 
@@ -91,6 +91,10 @@ func TestClientCancellation(t *testing.T) {
 				}
 				if want == context.DeadlineExceeded && !uerr.Timeout() {
 					result <- errors.New("timeout error does not report Timeout")
+					return
+				}
+				if strings.HasSuffix(err.Error(), "(Client.Timeout exceeded while awaiting headers)") != (mode == "client") {
+					result <- errors.New("wrong client timeout suffix for " + mode)
 					return
 				}
 				result <- err
@@ -187,6 +191,11 @@ func TestResponseBodyCancellation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer resp.Body.Close()
+			if body, ok := resp.Body.(*cancelBody); ok {
+				if _, nested := body.ReadCloser.(*cancelBody); nested {
+					t.Fatal("response body wrapped twice")
+				}
+			}
 			var b [1]byte
 			if _, err := io.ReadFull(resp.Body, b[:]); err != nil {
 				t.Fatal(err)
@@ -294,5 +303,33 @@ func TestResponseConnectionCleanup(t *testing.T) {
 			t.Fatalf("response=%v err=%v", resp, err)
 		}
 		waitError(t, peerDone, nil)
+	}
+}
+
+type timeoutTransport struct {
+	ctx context.Context
+}
+
+func (rt *timeoutTransport) RoundTrip(req *Request) (*Response, error) {
+	rt.ctx = req.Context()
+	return &Response{Body: io.NopCloser(strings.NewReader("ok"))}, nil
+}
+
+func TestCustomTransportTimeout(t *testing.T) {
+	rt := new(timeoutTransport)
+	client := &Client{Transport: rt, Timeout: time.Minute}
+	resp, err := client.Get("http://example.test/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if _, ok := rt.ctx.Deadline(); !ok || rt.ctx.Err() != nil {
+		t.Fatal("expected an active deadline until the body is read")
+	}
+	if data, err := io.ReadAll(resp.Body); err != nil || string(data) != "ok" {
+		t.Fatalf("body = %q, err = %v", data, err)
+	}
+	if rt.ctx.Err() != context.Canceled {
+		t.Fatal("client timer still active after EOF")
 	}
 }
