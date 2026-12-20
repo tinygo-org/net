@@ -13,6 +13,7 @@ package http
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"net/http/internal/ascii"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
@@ -103,10 +105,8 @@ type Client struct {
 	// The Client cancels requests to the underlying Transport
 	// as if the Request's Context ended.
 	//
-	// For compatibility, the Client will also use the deprecated
-	// CancelRequest method on Transport if found. New
-	// RoundTripper implementations should use the Request's Context
-	// for cancellation instead of implementing CancelRequest.
+	// Bare metal and scheduler=none rely on driver deadlines after dialing.
+	// Blocked upload readers and custom transports need their own timeouts.
 	Timeout time.Duration
 }
 
@@ -158,7 +158,7 @@ func (c *Client) send(req *Request, deadline time.Time) (resp *Response, didTime
 			req.AddCookie(cookie)
 		}
 	}
-	resp, didTimeout, err = send(req, deadline)
+	resp, didTimeout, err = send(req, c.transport(), deadline)
 	if err != nil {
 		return nil, didTimeout, err
 	}
@@ -177,11 +177,21 @@ func (c *Client) deadline() time.Time {
 	return time.Time{}
 }
 
+func (c *Client) transport() RoundTripper {
+	if c.Transport != nil {
+		return c.Transport
+	}
+	return DefaultTransport
+}
+
 // send issues an HTTP request.
 // Caller should close resp.Body when done reading from it.
-func send(req *Request, deadline time.Time) (resp *Response, didTimeout func() bool, err error) {
+func send(req *Request, rt RoundTripper, deadline time.Time) (resp *Response, didTimeout func() bool, err error) {
 
-	// TINYGO: Removed round tripper
+	if rt == nil {
+		req.closeBody()
+		return nil, alwaysFalse, errors.New("http: no Client.Transport or DefaultTransport")
+	}
 
 	if req.URL == nil {
 		req.closeBody()
@@ -208,30 +218,54 @@ func send(req *Request, deadline time.Time) (resp *Response, didTimeout func() b
 		req.Header.Set("Authorization", "Basic "+basicAuth(username, password))
 	}
 
-	resp, err = roundTrip(req)
+	ctx := req.Context()
+	if d, ok := ctx.Deadline(); ok && !deadline.Before(d) {
+		deadline = time.Time{}
+	}
+	stop := func() {}
+	if asyncCancel && !deadline.IsZero() {
+		ctx, stop = context.WithDeadline(ctx, deadline)
+		req = req.WithContext(ctx)
+	}
+	if err = ctx.Err(); err != nil {
+		req.closeBody()
+	} else if t, ok := rt.(*Transport); !asyncCancel && ok {
+		resp, err = t.roundTrip(req, deadline)
+	} else {
+		resp, err = rt.RoundTrip(req)
+	}
 	if err != nil {
-
-		// TINYGO: Remove TLS error check
-
-		// didTimeout must be non-nil whenever err != nil: c.do calls
-		// didTimeout() on the error path. The named return is nil here (TinyGo
-		// dropped setRequestCancel), so return alwaysFalse instead to avoid a
-		// nil func-value dereference on a failed dial.
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		stop()
+		if !deadline.IsZero() && err == context.DeadlineExceeded && !time.Now().Before(deadline) {
+			return nil, func() bool { return true }, err
+		}
 		return nil, alwaysFalse, err
 	}
 	if resp == nil {
-		return nil, alwaysFalse, fmt.Errorf("http: sendit returned a nil *Response with a nil error")
+		stop()
+		return nil, alwaysFalse, errors.New("http: RoundTripper returned a nil response with a nil error")
 	}
-
-	// TINYGO: Skip check for resp.Body == nil since we'll set it in roundTrip
-
+	if resp.Body == nil {
+		if resp.ContentLength > 0 && req.Method != "HEAD" {
+			stop()
+			return nil, alwaysFalse, errors.New("http: RoundTripper returned a nil body")
+		}
+		resp.Body = NoBody
+	}
+	if !asyncCancel || deadline.IsZero() || resp.Body == NoBody {
+		stop()
+	} else if b, ok := resp.Body.(*cancelBody); ok {
+		b.cancelTimer = stop
+	} else {
+		resp.Body = &cancelBody{ReadCloser: resp.Body, req: req, stop: stop}
+	}
 	return resp, nil, nil
 }
 
-func roundTrip(req *Request) (*Response, error) {
-
-	// TINYGO: This is an approximation of Transport.roudTrip()
-
+func (t *Transport) roundTrip(req *Request, deadline time.Time) (resp *Response, err error) {
 	if req.URL == nil {
 		req.closeBody()
 		return nil, errors.New("http: nil Request.URL")
@@ -273,49 +307,115 @@ func roundTrip(req *Request) (*Response, error) {
 		return nil, errors.New("http: no Host in request URL")
 	}
 
-	// TINYGO: From here on just brute force dial a connection,
-	// TINYGO: send the request, read and return the response.
-	// TINYGO: The connection is closed when resp body is closed.
-
-	var conn net.Conn
-	var err error
-
-	host := req.Host
-	missingPort := !strings.Contains(host, ":")
-
-	switch scheme {
-	case "http":
-		if missingPort {
-			host = host + ":80"
+	ctx := req.Context()
+	if !asyncCancel {
+		if d, ok := ctx.Deadline(); ok && (deadline.IsZero() || d.Before(deadline)) {
+			deadline = d
 		}
-		conn, err = net.Dial("tcp", host)
-	case "https":
-		if missingPort {
-			host = host + ":443"
-		}
-		conn, err = tls.Dial("tcp", host, nil)
 	}
+	if err := requestError(req, deadline); err != nil {
+		req.closeBody()
+		return nil, err
+	}
+	cancel := func() {}
+	if asyncCancel && req.Cancel != nil {
+		ctx, cancel = context.WithCancel(ctx)
+		go func(ch <-chan struct{}) {
+			select {
+			case <-ch:
+				cancel()
+			case <-ctx.Done():
+			}
+		}(req.Cancel)
+	}
+
+	host := req.URL.Host
+	if req.URL.Port() == "" {
+		if scheme == "http" {
+			host += ":80"
+		} else {
+			host += ":443"
+		}
+	}
+	conn, err := dialRequest(ctx, func() (net.Conn, error) {
+		if scheme == "https" {
+			d := tls.Dialer{Config: t.TLSClientConfig}
+			return d.DialContext(ctx, "tcp", host)
+		}
+		if t.DialContext != nil {
+			return t.DialContext(ctx, "tcp", host)
+		}
+		if t.Dial != nil {
+			return t.Dial("tcp", host)
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", host)
+	})
 	if err != nil {
+		if cause := requestError(req, deadline); cause != nil {
+			err = cause
+		}
+		cancel()
 		req.closeBody()
 		return nil, err
 	}
 
-	// TINYGO: TODO handle timeouts
+	closeConn := sync.OnceFunc(func() { conn.Close() })
+	stop := closeConn
+	if asyncCancel && ctx.Done() != nil {
+		req = req.WithContext(ctx)
+		if req.Body != nil {
+			req.Body = &onceCloseBody{ReadCloser: req.Body}
+		}
+		unwatch := context.AfterFunc(ctx, func() {
+			closeConn()
+			req.closeBody()
+		})
+		stop = func() {
+			unwatch()
+			closeConn()
+			cancel()
+		}
+	}
+	defer func() {
+		if err != nil {
+			if cause := requestError(req, deadline); cause != nil {
+				err = cause
+			}
+			stop()
+		}
+	}()
 
+	if err = requestError(req, deadline); err != nil {
+		req.closeBody()
+		return nil, err
+	}
+	if !asyncCancel && !deadline.IsZero() {
+		if err = conn.SetDeadline(deadline); err != nil {
+			req.closeBody()
+			return nil, err
+		}
+	}
 	writer := bufio.NewWriter(conn)
 	if err = req.Write(writer); err != nil {
-		req.closeBody()
 		return nil, err
 	}
-	req.closeBody()
 	if err = writer.Flush(); err != nil {
 		return nil, err
 	}
 
-	req.onEOF = func() { conn.Close() }
-
-	reader := bufio.NewReader(conn)
-	return ReadResponse(reader, req)
+	resp, err = ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return nil, err
+	}
+	if err = requestError(req, deadline); err != nil {
+		return nil, err
+	}
+	if resp.Body == NoBody {
+		stop()
+	} else {
+		resp.Body = &cancelBody{ReadCloser: resp.Body, req: req, deadline: deadline, stop: stop}
+	}
+	return resp, nil
 }
 
 // See 2 (end of page 4) https://www.ietf.org/rfc/rfc2617.txt
@@ -440,10 +540,6 @@ func urlErrorOp(method string) string {
 // Any returned error will be of type [*url.Error]. The url.Error
 // value's Timeout method will report true if the request timed out.
 func (c *Client) Do(req *Request) (*Response, error) {
-	if c.Transport != nil {
-		return c.Transport.RoundTrip(req)
-	}
-
 	return c.do(req)
 }
 
@@ -457,20 +553,12 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 	}
 	_ = *c // panic early if c is nil; see go.dev/issue/53521
 
-	var err error
-	var didTimeout func() bool
-	var resp *Response
-	var deadline = c.deadline()
-
-	// TINYGO: lots removed here, mostly handling multiple requests.
-	// TINYGO: we just want simple GET, POST, etc.  In and out.
-
-	if resp, didTimeout, err = c.send(req, deadline); err != nil {
-		// c.send() always closes req.Body
-		if !deadline.IsZero() && didTimeout() {
-			return nil, fmt.Errorf("%s (Client.Timeout exceeded while awaiting headers)", err.Error())
+	resp, didTimeout, err := c.send(req, c.deadline())
+	if err != nil {
+		if didTimeout() {
+			err = clientTimeoutError{}
 		}
-		return nil, err
+		return nil, &url.Error{Op: urlErrorOp(req.Method), URL: req.URL.Redacted(), Err: err}
 	}
 
 	return resp, nil

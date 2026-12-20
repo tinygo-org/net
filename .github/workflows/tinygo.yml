@@ -31,6 +31,8 @@ jobs:
         run: |
           tinygo test net
           tinygo test net/http/internal/ascii
+          tinygo test -timeout 60s -scheduler=threads net/http
+          tinygo test -timeout 60s -scheduler=tasks net/http
 
       - name: Build for wasm and wasip1
         run: |

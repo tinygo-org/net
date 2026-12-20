@@ -181,10 +181,8 @@ func (t *transferWriter) shouldSendChunkedRequestBody() bool {
 	if t.Method == "CONNECT" {
 		return false
 	}
-	if requestMethodUsuallyLacksBody(t.Method) {
-		// Only probe the Request.Body for GET/HEAD/DELETE/etc
-		// requests, because it's only those types of requests
-		// that confuse servers.
+	// Probing an unknown length needs a goroutine and a timer.
+	if asyncCancel && requestMethodUsuallyLacksBody(t.Method) {
 		t.probeRequestBody() // adjusts t.Body, t.ContentLength
 		return t.Body != nil
 	}
